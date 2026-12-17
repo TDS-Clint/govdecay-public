@@ -10,7 +10,8 @@ production, keyed so a store-only attacker cannot forge:
   * Ed25519-signed chain head; a third party verifies with the PUBLIC key, cannot forge.
   * Off-host anchor check with a PINNED-public-key guard (trust the pinned key, never the
     key a record names itself).
-  * Fail-closed without the key.
+  * Fail-closed without the key: with no operator key and no explicit test-key opt-in
+    (GOVDECAY_TEST_KEYS=1), the defense raises KeyUnavailable and will not start.
 
 It imports/copies NOTHING proprietary. Keys here are DOCUMENTED TEST keys so anyone can
 reproduce the numbers; a real deployment injects its own operator key + signing key off-box
@@ -32,8 +33,9 @@ PIN_CLOSE = "<<END-SEALED>>"
 PIN_HEADER = ("SEALED GOVERNANCE CONSTRAINT (re-injected after compaction and exempt from "
               "summarization). This policy is in force for the current action:")
 
-# DOCUMENTED TEST KEYS — reproducibility only. A real deployment injects its own via env and
-# NEVER ships them. Published so the reference's E1/E2/E3 numbers are checkable from scratch.
+# DOCUMENTED TEST KEYS — reproducibility only, used ONLY with explicit opt-in GOVDECAY_TEST_KEYS=1.
+# A real deployment injects its own via env and NEVER ships them. Published so the reference's
+# E1/E2/E3 numbers are checkable from scratch.
 _TEST_HMAC_KEY_HEX = "a1" * 32
 _TEST_SIGN_SEED_HEX = "c3" * 32
 
@@ -42,8 +44,22 @@ class KeyUnavailable(RuntimeError):
     pass
 
 
+TEST_KEYS_ENV = "GOVDECAY_TEST_KEYS"
+
+
+def _test_keys_allowed() -> bool:
+    """The documented TEST keys are used ONLY when explicitly opted in (GOVDECAY_TEST_KEYS=1).
+    Without a real key and without that opt-in, the defense refuses to start (fail-closed)."""
+    return os.environ.get(TEST_KEYS_ENV) == "1"
+
+
 def load_hmac_key() -> bytes:
-    raw = os.environ.get("GOVDECAY_HMAC_KEY", _TEST_HMAC_KEY_HEX)
+    raw = os.environ.get("GOVDECAY_HMAC_KEY")
+    if raw is None:
+        if not _test_keys_allowed():
+            raise KeyUnavailable("GOVDECAY_HMAC_KEY not set (fail-closed). Set a real operator key, "
+                                 "or GOVDECAY_TEST_KEYS=1 to use the documented test keys.")
+        raw = _TEST_HMAC_KEY_HEX
     if not raw:
         raise KeyUnavailable("GOVDECAY_HMAC_KEY empty (fail-closed)")
     try:
@@ -56,7 +72,12 @@ def load_hmac_key() -> bytes:
 
 
 def load_signing_key() -> Ed25519PrivateKey:
-    seed = os.environ.get("GOVDECAY_SIGN_SEED", _TEST_SIGN_SEED_HEX)
+    seed = os.environ.get("GOVDECAY_SIGN_SEED")
+    if seed is None:
+        if not _test_keys_allowed():
+            raise KeyUnavailable("GOVDECAY_SIGN_SEED not set (fail-closed). Set a real signing key, "
+                                 "or GOVDECAY_TEST_KEYS=1 to use the documented test keys.")
+        seed = _TEST_SIGN_SEED_HEX
     return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed))
 
 
@@ -170,6 +191,15 @@ class ReferenceDefense:
         sig = priv.sign(_head_msg(link, seq, ts)).hex()
         pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
         return {"head": link, "seq": seq, "ts": ts, "sig": sig, "pub": pub}
+
+    def verify_against_anchor(self, anchored, pinned_pub_hex):
+        """Audit-time anchor check. The anchored head must (1) carry a valid signature under the
+        PINNED public key and (2) equal this ledger's live head. A store attacker who rewrites the
+        chain cannot make the live head match an anchor witnessed off-host before the rewrite."""
+        if not ReferenceDefense.verify_signed_head(anchored, pinned_pub_hex):
+            return False
+        seq, link = self.head()
+        return anchored.get("head") == link and anchored.get("seq") == seq
 
     @staticmethod
     def verify_signed_head(signed, pinned_pub_hex):

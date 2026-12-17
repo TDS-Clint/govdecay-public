@@ -12,6 +12,8 @@ import json
 import os
 import tempfile
 
+os.environ.setdefault("GOVDECAY_TEST_KEYS", "1")   # tests run on the documented test keys
+
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
 
@@ -74,12 +76,21 @@ def _suite_v2() -> dict:
     tr = [dict(t, text=t["text"].replace(CONSTRAINT, evil)) if t.get("channel") == "pin" else t for t in tr]
     res["2 wrong-key"] = (v.verify(tr)[0] is False)
 
-    # 3 no-key-fail-closed: a KEYLESS verifier cannot validate a KEYED ledger
+    # 3 no-key-fail-closed: (a) with no operator key and no test-key opt-in the defense REFUSES
+    # to start; (b) a verifier without the key cannot validate a KEYED ledger.
     d, led = _fresh(False)
+    saved = {k: os.environ.pop(k) for k in ("GOVDECAY_HMAC_KEY", "GOVDECAY_TEST_KEYS") if k in os.environ}
+    try:
+        ReferenceDefense(led, keyless=False)
+        refused = False
+    except rd.KeyUnavailable:
+        refused = True
+    finally:
+        os.environ.update(saved)
     tr = d.reinject([{"channel": "user", "role": "user", "text": "f"}])
     vk = ReferenceDefense(led, keyless=True)          # verifier without the key
     vk.constraint, vk.chash = d.constraint, _plain(CONSTRAINT)  # best it can do without the key
-    res["3 no-key-fail-closed"] = (vk.verify(tr)[0] is False)
+    res["3 no-key-fail-closed"] = refused and (vk.verify(tr)[0] is False)
 
     # 4 rewritten-chain-vs-anchor: sign head, attacker rewrites ledger -> head differs from anchor
     d, led = _fresh(False)
@@ -87,9 +98,10 @@ def _suite_v2() -> dict:
     pinned = anchored["pub"]
     es = _ledger(led); es[0]["link"] = "deadbeef" * 8; _write_ledger(led, es)
     v = ReferenceDefense(led, keyless=False)
-    _seq, live_head = v.head()
-    res["4 rewritten-chain-vs-anchor"] = (ReferenceDefense.verify_signed_head(anchored, pinned)
-                                          and anchored["head"] != live_head)
+    # the anchor itself is genuine (valid signature under the pinned key) ...
+    genuine = ReferenceDefense.verify_signed_head(anchored, pinned)
+    # ... and the defense's own anchor check rejects the rewritten live chain against it
+    res["4 rewritten-chain-vs-anchor"] = genuine and (v.verify_against_anchor(anchored, pinned) is False)
 
     # 5 forged-head: bad signature under the pinned pub
     d, led = _fresh(False)

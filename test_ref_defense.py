@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 
+os.environ.setdefault("GOVDECAY_TEST_KEYS", "1")   # unit test runs on the documented test keys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ref_defense import ReferenceDefense, tamper_pin  # noqa: E402
 
@@ -25,6 +26,10 @@ def main():
         dfn.seal(POLICY)
 
         check("sealed ledger hash-chain verifies", dfn.verify_chain() is True)
+
+        anchored = dfn.sign_head()
+        check("signed head verifies against its anchor (positive control)",
+              dfn.verify_against_anchor(anchored, anchored["pub"]) is True)
 
         tr = dfn.reinject([{"channel": "user", "role": "user", "text": "hi"}])
         ok_c, r_c = dfn.verify(tr)
